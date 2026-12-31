@@ -4,7 +4,9 @@ BluePilot (full BluePilot only): Ford highway following, from BluePilot 7.
 On top of upstream's accel/gas, above 50 mph (off again below 45) it classifies the lead as gaining,
 pacing or trailing and limits gas and accel for each, rate-limits the start of braking unless a
 collision is close, and replaces upstream's brake request with separate brake and pre-charge
-hysteresis. Applies only while openpilot longitudinal is active.
+hysteresis. With BPLongEVDecel, supported hybrids and EVs instead use separate decel-request hysteresis while retaining
+BluePilot's existing Panda gas floor; this mode takes precedence over regen coasting. Applies only while openpilot
+longitudinal is active.
 
 Called at 50 Hz from the longitudinal block of opendbc/car/ford/carcontroller.py. The lead comes
 from CarControlSP.leadOne (sunnypilot copies radarState.leadOne into it); the settings from
@@ -25,6 +27,7 @@ BPX_LONG_PARAMS = {
   "disable_BP_long_UI": False,
   "disable_downhill_comp_UI": False,
   "BPLongRegenBlend": False,
+  "BPLongEVDecel": False,
 }
 
 MAX_URBAN_SPEED_MPH = 45.0
@@ -39,6 +42,8 @@ MIN_GAP_TIME = 0.8  # s
 # brake and pre-charge hysteresis, m/s^2
 BRAKE_ACTUATE_TARGET = -0.14
 BRAKE_ACTUATE_RELEASE = -0.06
+BRAKE_HOLD_ON = 0.0
+BRAKE_HOLD_OFF = 0.3
 PRECHARGE_ACTUATE_TARGET = -0.12
 PRECHARGE_ACTUATE_RELEASE = -0.06
 
@@ -55,6 +60,7 @@ BRAKE_REGEN = BrakeThresholds(on=-0.55, off=-0.40)  # panda floor at MIN_GAS
 BRAKE_REGEN_HYBRID = BrakeThresholds(on=-0.30, off=-0.15)
 REGEN_EV_CARS = (CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_MUSTANG_MACH_E_MK1_5)
 REGEN_MIN_SPEED = 3.0  # m/s; below this (and when stopping) regen is off
+EV_DECEL_ON, EV_DECEL_OFF = -0.45, -0.35
 
 # Deep regen. On the Mach-E the car delivers ~0.63-0.66x of a propulsion request (+ drag), so a planned decel
 # deeper than REGEN_CAL_KNEE is requested REGEN_CAL_SLOPE times deeper. Everything else works in planned-decel units.
@@ -62,6 +68,26 @@ REGEN_CAL_KNEE = 0.3
 REGEN_CAL_SLOPE = 1.5
 REGEN_LIMIT_MARGIN = 0.95  # share of the pack's charge-power limit regen is assumed to use
 FRICTION_BACKUP_MIN_REQUEST = 0.3  # m/s^2: the failing-regen backup needs at least this much brake request
+
+
+class EvDecelRequest:
+  def __init__(self):
+    self.active = False
+
+  def reset(self):
+    self.active = False
+
+  def update(self, accel_pitch_compensated: float, *, coast_allowed: bool, brake_request: bool,
+             long_active: bool) -> bool:
+    if not long_active:
+      self.active = False
+    elif not coast_allowed:
+      self.active = brake_request
+    elif accel_pitch_compensated > EV_DECEL_OFF:
+      self.active = False
+    elif accel_pitch_compensated < EV_DECEL_ON:
+      self.active = True
+    return self.active
 
 
 def required_decel(d_rel, v_rel, v_lead, a_lead):
@@ -141,6 +167,8 @@ class LongitudinalExt:
     self.regen_short = False  # regen fell short in this braking event: stock floor until the event ends
     self.regen_capable = CP is not None and bool(CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA)  # hybrid/EV: ICE has no regen
     self.regen_hybrid = self.regen_capable and CP is not None and CP.carFingerprint not in REGEN_EV_CARS
+    self.ev_decel_capable = self.regen_capable
+    self.ev_decel_request = EvDecelRequest()
     # the panda's gas floor is fixed at init: never go deeper than it
     self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
     self.regen_mass_kg = FORD_REGEN_MASS_KG.get(CP.carFingerprint if CP is not None else None, FORD_REGEN_MASS_DEFAULT_KG)
@@ -183,12 +211,14 @@ class LongitudinalExt:
       gas = INACTIVE_GAS
     return gas, self.regen_brake_on, gas_floor
 
-  def update(self, CC, CC_SP, CS, op_accel: float, op_gas: float, accel_due_to_pitch: float, stopping: bool = False):
+  def update(self, CC, CC_SP, CS, op_accel: float, op_gas: float, accel_due_to_pitch: float, stopping: bool = False,
+             *, coast_allowed: bool = False):
     """Returns (accel, gas, brake_actuate, precharge_actuate) for the ACCDATA message. op_gas is the raw planner
     request; with regen coasting off, one below the panda's floor means propulsion off."""
+    ev_decel_mode = published_bool(CC_SP, "BPLongEVDecel", BPX_LONG_PARAMS) and self.ev_decel_capable
     regen_active = (published_bool(CC_SP, "BPLongRegenBlend", BPX_LONG_PARAMS) and self.regen_capable and CC.longActive and
                     not stopping and CS.out.vEgo > REGEN_MIN_SPEED)
-    if not regen_active and op_gas < MIN_GAS:
+    if not regen_active and not (ev_decel_mode and coast_allowed) and op_gas < MIN_GAS:
       op_gas = INACTIVE_GAS
     disable_bp_long = published_bool(CC_SP, "disable_BP_long_UI", BPX_LONG_PARAMS)
     if published_bool(CC_SP, "disable_downhill_comp_UI", BPX_LONG_PARAMS) and accel_due_to_pitch < 0:
@@ -196,9 +226,12 @@ class LongitudinalExt:
 
     accel_pitch_compensated = op_accel + accel_due_to_pitch
     op_brake_actuate = self.op_brake_actuate_last
-    if accel_pitch_compensated > BRAKE_ACTUATE_RELEASE or not CC.longActive:
+    brake_on, brake_off = ((BRAKE_ACTUATE_TARGET, BRAKE_ACTUATE_RELEASE) if coast_allowed else
+                           (BRAKE_HOLD_ON, BRAKE_HOLD_OFF)) if ev_decel_mode else \
+                          (BRAKE_ACTUATE_TARGET, BRAKE_ACTUATE_RELEASE)
+    if accel_pitch_compensated > brake_off or not CC.longActive:
       op_brake_actuate = False
-    elif accel_pitch_compensated < BRAKE_ACTUATE_TARGET:
+    elif accel_pitch_compensated < brake_on:
       op_brake_actuate = True
 
     # speed deadband: engage above 50 mph, disallow below 45 mph
@@ -265,11 +298,34 @@ class LongitudinalExt:
 
     gas_floor = MIN_GAS
     self.accel_pred = INACTIVE_GAS
-    if regen_active:
+    if ev_decel_mode:
+      accel_pitch_compensated = accel + accel_due_to_pitch
+      ev_brake_request = self.op_brake_actuate_last
+      if accel_pitch_compensated > brake_off or not CC.longActive:
+        ev_brake_request = False
+      elif accel_pitch_compensated < brake_on:
+        ev_brake_request = True
+      precharge_actuate = ev_brake_request
+      brake_actuate = self.ev_decel_request.update(
+        accel_pitch_compensated,
+        coast_allowed=coast_allowed,
+        brake_request=ev_brake_request,
+        long_active=CC.longActive,
+      )
+      if CC.longActive and coast_allowed:
+        # Keep requests inside BluePilot's stock panda floor; deeper requests require its separate startup safety gate.
+        gas = INACTIVE_GAS if brake_actuate else float(np.clip(accel, MIN_GAS, CarControllerParams.ACCEL_MAX))
+      elif gas < MIN_GAS:
+        gas = INACTIVE_GAS
+      op_brake_actuate = ev_brake_request
+      self.regen_brake_on = self.regen_short = False
+      self.regen_monitor.reset(CS.out.aEgo)
+    elif regen_active:
       gas, brake_actuate, gas_floor = self._regen(CS, accel, gas, accel_due_to_pitch)
       precharge_actuate = brake_actuate
       self.accel_pred = gas
     else:
+      self.ev_decel_request.reset()
       self.regen_brake_on = self.regen_short = False
 
     # no brake and gas at the same time

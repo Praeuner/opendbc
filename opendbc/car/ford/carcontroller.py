@@ -182,6 +182,10 @@ class CarController(CarControllerBase):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
+      coast_allowed = (actuators.longControlState == LongCtrlState.pid and len(CC.orientationNED) == 3 and
+                       CS.out.vEgo >= 5.0 and not (CS.out.standstill or CS.out.cruiseState.standstill) and
+                       CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted or CS.out.brakePressed or CS.out.gasPressed) and
+                       not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation))
       if accel_pitch_compensated > 0.3 or not CC.longActive:
         self.brake_request = False
       elif accel_pitch_compensated < 0.0:
@@ -190,7 +194,8 @@ class CarController(CarControllerBase):
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
       # TODO: look into using the actuators packet to send the desired speed
       # BluePilot (bp-full): BP longitudinal and its own brake/pre-charge requests replace brake_request above
-      accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch, stopping)
+      accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(
+        CC, CC_SP, CS, accel, gas, accel_due_to_pitch, stopping, coast_allowed=coast_allowed)
       can_sends.append(fordcan_ext.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping,
                                                   brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX,
                                                   aeb_torque_cut=CS.stock_aeb_torque_cut,  # BluePilot: the camera's AEB torque cut
